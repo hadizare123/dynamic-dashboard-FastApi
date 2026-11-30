@@ -14,7 +14,7 @@ class SysDataSource(Base):
     db_type = Column(String(50), nullable=False)
     jdbc_url = Column(Text, nullable=False)
     username = Column(String(100))
-    password_enc = Column(String(255)) # اصلاح شد: نام ستون در دیتابیس معمولاً password_enc است
+    password_enc = Column(Text)
     pool_min_idle = Column(Integer, default=2)
     pool_max_size = Column(Integer, default=10)
     is_active = Column(Boolean, default=True)

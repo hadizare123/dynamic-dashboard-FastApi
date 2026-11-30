@@ -1,0 +1,72 @@
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.Directory.database import get_db
+from app.models.auth import User, LoginSession
+from app.api.v1.auth import require_admin, csrf_check
+from app.services.passwords import hash_password
+
+
+router = APIRouter(prefix="/api/admin/users", tags=["Users"], dependencies=[Depends(require_admin), Depends(csrf_check)])
+
+
+class UserWrite(BaseModel):
+    username: str = Field(min_length=1, max_length=100)
+    password: str | None = Field(default=None, min_length=12, max_length=256)
+    isActive: bool = True
+
+    @field_validator("username")
+    @classmethod
+    def clean_username(cls, value):
+        value = value.strip().casefold()
+        if not value or len(value) > 100:
+            raise ValueError("نام کاربری معتبر وارد کنید.")
+        return value
+
+
+def serialize(user):
+    return {"userId": user.user_id, "username": user.username, "isActive": user.is_active,
+            "isAdmin": user.is_admin, "createdAt": user.created_at}
+
+
+def commit(db):
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "این نام کاربری قبلاً ثبت شده است.")
+
+
+@router.get("")
+def list_users(db: Session = Depends(get_db)):
+    return [serialize(user) for user in db.query(User).order_by(User.user_id).all()]
+
+
+@router.post("", status_code=201)
+def create_user(payload: UserWrite, db: Session = Depends(get_db)):
+    if payload.password is None:
+        raise HTTPException(422, "برای کاربر جدید رمز عبور وارد کنید.")
+    user = User(username=payload.username, password_hash=hash_password(payload.password),
+                is_active=payload.isActive, is_admin=False)
+    db.add(user)
+    commit(db)
+    return serialize(user)
+
+
+@router.put("/{user_id}")
+def update_user(user_id: int, payload: UserWrite, db: Session = Depends(get_db), actor: User = Depends(require_admin)):
+    user = db.get(User, user_id)
+    if user is None:
+        raise HTTPException(404, "کاربر پیدا نشد.")
+    if user_id == actor.user_id and not payload.isActive:
+        raise HTTPException(422, "نمی‌توانید حساب فعلی خود را غیرفعال کنید.")
+    user.username = payload.username
+    user.is_active = payload.isActive
+    if payload.password is not None:
+        user.password_hash = hash_password(payload.password)
+    if payload.password is not None or not user.is_active:
+        db.query(LoginSession).filter_by(user_id=user_id).delete(synchronize_session=False)
+    commit(db)
+    return serialize(user)

@@ -1,20 +1,35 @@
 import json
-from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+import logging
+from typing import Literal, Optional
+from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Response, status
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.alias_generators import to_camel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.api.v1.auth import csrf_check, current_user, require_admin
 from app.Directory.database import get_db
-from app.models.dashboard_meta import SysDashboard, SysDashboardQuery, SysDashboardWidget
+from app.models.auth import User
+from app.models.dashboard_meta import DashboardWidgetPlacement as Placement
+from app.models.dashboard_meta import (
+    SysDashboard,
+    SysDashboardQuery,
+    SysDashboardWidget,
+)
+from app.schemas.dashboard_query_parameters import (
+    DateParameterRequest,
+    QueryParameterError,
+)
 from app.services.QueryExecutionService import QueryExecutionService
 
+
 router = APIRouter()
+logger = logging.getLogger(__name__)
+_ADMIN = [Depends(require_admin), Depends(csrf_check)]
 
 
-# ==========================================
-# Pydantic Schemas
-# ==========================================
 class DashboardCreateRequest(BaseModel):
     dashboard_code: str = Field(..., min_length=1, max_length=50, description="کد یکتای داشبورد")
     title: str = Field(..., min_length=1, max_length=100, description="عنوان داشبورد")
@@ -37,9 +52,13 @@ class DashboardUpdateRequest(BaseModel):
     is_public: bool = True
 
 
-# ==========================================
-# Helpers / Serializers
-# ==========================================
+def _readable_dashboard(db: Session, dashboard_id: int, user: User):
+    dashboard = db.get(SysDashboard, dashboard_id)
+    if dashboard is None or (dashboard.is_public is not True and not user.is_admin):
+        raise HTTPException(status_code=404, detail="داشبورد پیدا نشد.")
+    return dashboard
+
+
 def _parse_json_object(value):
     if not isinstance(value, str):
         return value
@@ -66,21 +85,32 @@ def _serialize_dashboard(d):
     }
 
 
-def _serialize_widget(w):
+def _serialize_widget(w, placement=None):
+    layout = placement or w
     return {
         "widgetId": w.widget_id,
-        "dashboardId": w.dashboard_id,
+        "dashboardIds": [p.dashboard_id for p in w.placements],
+        "placements": [
+            {
+                "dashboardId": p.dashboard_id,
+                "gridPosX": p.grid_pos_x,
+                "gridPosY": p.grid_pos_y,
+                "gridWidth": p.grid_width,
+                "gridHeight": p.grid_height,
+            }
+            for p in w.placements
+        ],
         "queryId": w.query_id,
         "widgetTitle": w.widget_title,
         "widgetType": w.widget_type,
-        "gridPosX": w.grid_pos_x,
-        "gridPosY": w.grid_pos_y,
-        "gridWidth": w.grid_width,
-        "gridHeight": w.grid_height,
+        "gridPosX": layout.grid_pos_x,
+        "gridPosY": layout.grid_pos_y,
+        "gridWidth": layout.grid_width,
+        "gridHeight": layout.grid_height,
         "widgetProps": _parse_json_object(w.widget_props),
         "columnTitles": w.column_titles or {},
-        "sortOrder": w.sort_order,
-        "isVisible": w.is_visible,
+        "sortOrder": layout.sort_order,
+        "isVisible": w.is_visible and layout.is_visible,
         "createdAt": getattr(w, "created_at", None) or getattr(w, "createdAt", None),
     }
 
@@ -90,28 +120,20 @@ def _handle_create_dashboard(payload: DashboardCreateRequest, db: Session):
     clean_title = payload.title.strip()
 
     if not clean_code:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="کد داشبورد نمی‌تواند خالی باشد.",
-        )
+        raise HTTPException(status_code=422, detail="کد داشبورد نمی‌تواند خالی باشد.")
     if not clean_title:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail="عنوان داشبورد نمی‌تواند خالی باشد.",
-        )
+        raise HTTPException(status_code=422, detail="عنوان داشبورد نمی‌تواند خالی باشد.")
 
-    # بررسی تکراری نبودن کد قبل از insert
-    existing = db.query(SysDashboard).filter(SysDashboard.dashboard_code == clean_code).first()
+    existing = db.query(SysDashboard).filter(
+        SysDashboard.dashboard_code == clean_code
+    ).first()
     if existing:
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=409,
             detail=f"داشبوردی با کد '{clean_code}' از قبل ثبت شده است.",
         )
 
-    # مقداردهی به تم پیش‌فرض در صورت خالی بودن
     default_theme = '{"bg": "#17151C", "accent": "#AAA2B3", "card_bg": "#292531"}'
-    theme_val = payload.theme_config if payload.theme_config else default_theme
-
     new_dashboard = SysDashboard(
         dashboard_code=clean_code,
         title=clean_title,
@@ -119,7 +141,7 @@ def _handle_create_dashboard(payload: DashboardCreateRequest, db: Session):
         icon_name=payload.icon_name or "ph-squares-four",
         layout_type=payload.layout_type or "GRID",
         refresh_rate_sec=payload.refresh_rate_sec if payload.refresh_rate_sec is not None else 0,
-        theme_config=theme_val,
+        theme_config=payload.theme_config or default_theme,
         is_public=True if payload.is_public is None else payload.is_public,
         created_by=payload.created_by or "admin",
     )
@@ -128,50 +150,45 @@ def _handle_create_dashboard(payload: DashboardCreateRequest, db: Session):
         db.add(new_dashboard)
         db.commit()
         db.refresh(new_dashboard)
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="کد داشبورد تکراری است.",
-        )
+        raise HTTPException(status_code=409, detail="کد داشبورد تکراری است.") from exc
     except Exception as exc:
         db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"خطای پایگاه داده در ثبت داشبورد: {str(exc)}",
-        )
+        logger.exception("Dashboard creation failed")
+        raise HTTPException(status_code=500, detail="خطا در ثبت داشبورد.") from exc
 
     return _serialize_dashboard(new_dashboard)
 
 
-# ==========================================
-# Endpoints
-# ==========================================
-
-# هر دو مسیر پوشش داده شده‌اند تا اگر روتر با prefix="/dashboards" یا بدون پیشوند include شده باشد، 404 ندهد:
-@router.post("/", status_code=status.HTTP_201_CREATED)
-@router.post("/dashboards", status_code=status.HTTP_201_CREATED)
+@router.post("/", status_code=status.HTTP_201_CREATED, dependencies=_ADMIN)
+@router.post("/dashboards", status_code=status.HTTP_201_CREATED, dependencies=_ADMIN)
 def create_dashboard_endpoint(payload: DashboardCreateRequest, db: Session = Depends(get_db)):
     return _handle_create_dashboard(payload, db)
 
 
-@router.put("/dashboards/{dashboard_id}")
+@router.put("/dashboards/{dashboard_id}", dependencies=_ADMIN)
 def update_dashboard_endpoint(
-    dashboard_id: int, payload: DashboardUpdateRequest, db: Session = Depends(get_db)
+        dashboard_id: int,
+        payload: DashboardUpdateRequest,
+        db: Session = Depends(get_db),
 ):
-    dashboard = db.query(SysDashboard).filter(SysDashboard.dashboard_id == dashboard_id).first()
+    dashboard = db.get(SysDashboard, dashboard_id)
     if dashboard is None:
-        raise HTTPException(status_code=404, detail="Dashboard not found")
+        raise HTTPException(status_code=404, detail="داشبورد پیدا نشد.")
 
     clean_code = payload.dashboard_code.strip()
     clean_title = payload.title.strip()
     if not clean_code or not clean_title:
-        raise HTTPException(status_code=422, detail="کد و عنوان داشبورد نمی‌توانند خالی باشند.")
+        raise HTTPException(
+            status_code=422,
+            detail="کد و عنوان داشبورد نمی‌توانند خالی باشند.",
+        )
 
     duplicate = db.query(SysDashboard).filter(
         SysDashboard.dashboard_code == clean_code,
         SysDashboard.dashboard_id != dashboard_id,
-    ).first()
+        ).first()
     if duplicate is not None:
         raise HTTPException(status_code=409, detail="کد داشبورد تکراری است.")
 
@@ -183,46 +200,49 @@ def update_dashboard_endpoint(
     try:
         db.commit()
         db.refresh(dashboard)
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=409, detail="کد داشبورد تکراری است.")
-    except Exception:
+        raise HTTPException(status_code=409, detail="کد داشبورد تکراری است.") from exc
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail="خطا در ذخیره تغییرات داشبورد.")
+        raise HTTPException(status_code=500, detail="خطا در ذخیره تغییرات داشبورد.") from exc
 
     return _serialize_dashboard(dashboard)
 
 
-@router.delete("/dashboards/{dashboard_id}")
+@router.delete("/dashboards/{dashboard_id}", dependencies=_ADMIN)
 def delete_dashboard_endpoint(dashboard_id: int, db: Session = Depends(get_db)):
-    dashboard = db.query(SysDashboard).filter(SysDashboard.dashboard_id == dashboard_id).first()
+    dashboard = db.get(SysDashboard, dashboard_id)
     if dashboard is None:
         raise HTTPException(status_code=404, detail="داشبورد پیدا نشد.")
 
     try:
-        # Widgets belong to this dashboard; shared queries and data sources remain.
-        db.query(SysDashboardWidget).filter(
-            SysDashboardWidget.dashboard_id == dashboard_id
+        db.query(Placement).filter(
+            Placement.dashboard_id == dashboard_id
         ).delete(synchronize_session=False)
         db.delete(dashboard)
         db.commit()
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=409, detail="داشبورد به اطلاعات دیگری وابسته است و حذف نشد.")
-    except Exception:
+        raise HTTPException(
+            status_code=409,
+            detail="داشبورد به اطلاعات دیگری وابسته است و حذف نشد.",
+        ) from exc
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail="خطا در حذف داشبورد.")
+        raise HTTPException(status_code=500, detail="خطا در حذف داشبورد.") from exc
 
     return {"ok": True, "deleted_dashboard_id": dashboard_id}
 
 
 @router.get("/dashboards/list")
-def list_dashboards(db: Session = Depends(get_db)):
-    dashboards = (
-        db.query(SysDashboard)
-        .order_by(SysDashboard.dashboard_id.desc())
-        .all()
-    )
+def list_dashboards(
+        db: Session = Depends(get_db),
+        user: User = Depends(current_user),
+):
+    dashboards = db.query(SysDashboard)
+    if not user.is_admin:
+        dashboards = dashboards.filter(SysDashboard.is_public.is_(True))
 
     return [
         {
@@ -235,28 +255,41 @@ def list_dashboards(db: Session = Depends(get_db)):
             "refresh_rate_sec": d.refresh_rate_sec,
             "is_public": d.is_public,
         }
-        for d in dashboards
+        for d in dashboards.order_by(SysDashboard.dashboard_id.desc()).all()
     ]
-@router.get("/dashboards/{dashboard_id}")
-def get_dashboard_full_details(dashboard_id: int, db: Session = Depends(get_db)):
-    dashboard = db.query(SysDashboard).filter(SysDashboard.dashboard_id == dashboard_id).first()
-    if not dashboard:
-        raise HTTPException(status_code=404, detail="Dashboard not found")
 
-    widgets = db.query(SysDashboardWidget).filter(SysDashboardWidget.dashboard_id == dashboard_id).order_by(SysDashboardWidget.sort_order.asc()).all()
+
+@router.get("/dashboards/{dashboard_id}")
+def get_dashboard_full_details(
+        dashboard_id: int,
+        response: Response,
+        db: Session = Depends(get_db),
+        user: User = Depends(current_user),
+):
+    dashboard = _readable_dashboard(db, dashboard_id, user)
+    response.headers["Cache-Control"] = "no-store"
+
+    widgets = (
+        db.query(SysDashboardWidget, Placement)
+        .join(Placement, Placement.widget_id == SysDashboardWidget.widget_id)
+        .filter(Placement.dashboard_id == dashboard_id)
+        .order_by(Placement.sort_order.asc(), Placement.widget_id)
+        .all()
+    )
 
     query_service = QueryExecutionService()
     widgets_response = []
 
-    for widget in widgets:
+    for widget, placement in widgets:
+        widget_id = widget.widget_id
         w_res = {
-            "widget": _serialize_widget(widget),
+            "widget": _serialize_widget(widget, placement),
             "data": [],
             "columns": [],
-            "status": "OK"
+            "status": "OK",
         }
 
-        if widget.is_visible is False:
+        if widget.is_visible is False or placement.is_visible is False:
             w_res["status"] = "HIDDEN"
             widgets_response.append(w_res)
             continue
@@ -267,43 +300,99 @@ def get_dashboard_full_details(dashboard_id: int, db: Session = Depends(get_db))
             continue
 
         try:
-            # ⭐ مهم: خواندن کوئری و اجرای آن داخل یک try-except امن قرار گیرد
-            query_obj = db.query(SysDashboardQuery).filter(SysDashboardQuery.query_id == widget.query_id).first()
-            if not query_obj:
-                w_res["status"] = "NO_QUERY"
-            elif not getattr(query_obj, 'is_active', True):
-                w_res["status"] = "INACTIVE"
-            else:
-                w_res["columns"], w_res["data"] = query_service.execute_query(db, query_obj)
-        except Exception as e:
-            # 🔴 هر خطایی داد (چه در lookup و چه در execute)، تراکنش فوری ریست شود
-            db.rollback()
-            import traceback
-            traceback.print_exc()
+            query = db.get(SysDashboardQuery, widget.query_id)
 
+            if query is None:
+                w_res["status"] = "NO_QUERY"
+            elif not query.is_active:
+                w_res["status"] = "INACTIVE"
+            elif query.parameter_schema:
+                w_res["status"] = "NEEDS_PARAMETERS"
+                w_res["parameterSchema"] = query.parameter_schema
+            else:
+                w_res["columns"], w_res["data"] = query_service.execute_query(db, query)
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Initial query execution failed for widget %s on dashboard %s",
+                widget_id,
+                dashboard_id,
+            )
             w_res["status"] = "ERROR"
-            w_res["error"] = str(e)
+            w_res["error"] = "خواندن داده‌های ویجت ناموفق بود."
 
         widgets_response.append(w_res)
 
     return {"dashboard": _serialize_dashboard(dashboard), "widgets": widgets_response}
 
 
+@router.post(
+    "/dashboards/{dashboard_id}/widgets/{widget_id}/data",
+    dependencies=[Depends(csrf_check)],
+)
+def load_parameterized_widget_data(
+        dashboard_id: int,
+        widget_id: int,
+        payload: DateParameterRequest,
+        response: Response,
+        db: Session = Depends(get_db),
+        user: User = Depends(current_user),
+):
+    _readable_dashboard(db, dashboard_id, user)
 
+    widget = (
+        db.query(SysDashboardWidget)
+        .join(Placement, Placement.widget_id == SysDashboardWidget.widget_id)
+        .filter(
+            Placement.dashboard_id == dashboard_id,
+            Placement.widget_id == widget_id,
+            Placement.is_visible.is_(True),
+            SysDashboardWidget.is_visible.is_(True),
+            )
+        .one_or_none()
+    )
+    if widget is None:
+        raise HTTPException(
+            status_code=404,
+            detail="ویجت قابل نمایش در این داشبورد پیدا نشد.",
+        )
 
-# Widget administration uses the same router and database session as dashboards.
-from typing import Literal
-from pydantic import ConfigDict, field_validator, model_validator
-from pydantic.alias_generators import to_camel
+    query = db.get(SysDashboardQuery, widget.query_id) if widget.query_id else None
+    if query is None or not query.is_active:
+        raise HTTPException(status_code=409, detail="کوئری این ویجت دیگر فعال نیست.")
+    if not query.parameter_schema:
+        raise HTTPException(
+            status_code=409,
+            detail="کوئری ویجت پارامتر تاریخ ندارد؛ داشبورد را به‌روزرسانی کنید.",
+        )
+
+    try:
+        columns, rows = QueryExecutionService().execute_query(
+            db,
+            query,
+            parameters=payload.parameters,
+        )
+    except QueryParameterError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception(
+            "Query execution failed for widget %s on dashboard %s",
+            widget_id,
+            dashboard_id,
+        )
+        raise HTTPException(status_code=500, detail="اجرای کوئری ویجت ناموفق بود.") from exc
+
+    response.headers["Cache-Control"] = "no-store"
+    return {"columns": columns, "data": rows, "status": "OK"}
 
 
 class WidgetWriteRequest(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
 
-    dashboard_id: Optional[int] = Field(default=None, gt=0)
+    dashboard_ids: list[int] = Field(default_factory=list)
     query_id: int = Field(gt=0)
     widget_title: str = Field(min_length=1, max_length=150)
-    widget_type: Literal['TABLE', 'KPI', 'CHART_BAR', 'CHART_LINE', 'CHART_PIE'] = 'TABLE'
+    widget_type: Literal["TABLE", "KPI", "CHART_BAR", "CHART_LINE", "CHART_PIE"] = "TABLE"
     grid_pos_x: int = Field(default=0, ge=0, le=11)
     grid_pos_y: int = Field(default=0, ge=0)
     grid_width: int = Field(default=6, ge=1, le=12)
@@ -313,40 +402,68 @@ class WidgetWriteRequest(BaseModel):
     sort_order: int = 0
     is_visible: bool = True
 
-    @field_validator('widget_title')
+    @field_validator("widget_title")
     @classmethod
     def validate_title(cls, value):
         value = value.strip()
         if not value:
-            raise ValueError('عنوان ویجت نمی‌تواند خالی باشد.')
+            raise ValueError("عنوان ویجت نمی‌تواند خالی باشد.")
         return value
 
-    @model_validator(mode='after')
+    @model_validator(mode="after")
     def validate_grid(self):
         if self.grid_pos_x + self.grid_width > 12:
-            raise ValueError('موقعیت و عرض ویجت از ۱۲ ستون بیشتر است.')
+            raise ValueError("موقعیت و عرض ویجت از ۱۲ ستون بیشتر است.")
         return self
 
 
 def _widget_or_404(widget_id, db):
-    widget = db.query(SysDashboardWidget).filter(SysDashboardWidget.widget_id == widget_id).first()
+    widget = db.get(SysDashboardWidget, widget_id)
     if widget is None:
-        raise HTTPException(status_code=404, detail='ویجت پیدا نشد.')
+        raise HTTPException(status_code=404, detail="ویجت پیدا نشد.")
     return widget
 
 
 def _widget_values(payload, db, existing=None):
-    if payload.dashboard_id is not None and db.get(SysDashboard, payload.dashboard_id) is None:
-        raise HTTPException(status_code=422, detail='داشبورد انتخاب‌شده پیدا نشد.')
-    query = db.query(SysDashboardQuery).filter(SysDashboardQuery.query_id == payload.query_id).first()
+    if any(db.get(SysDashboard, ident) is None for ident in payload.dashboard_ids):
+        raise HTTPException(status_code=422, detail="داشبورد انتخاب‌شده پیدا نشد.")
+
+    query = db.get(SysDashboardQuery, payload.query_id)
     if query is None:
-        raise HTTPException(status_code=422, detail='کوئری انتخاب‌شده پیدا نشد.')
+        raise HTTPException(status_code=422, detail="کوئری انتخاب‌شده پیدا نشد.")
     if not query.is_active and (existing is None or existing.query_id != payload.query_id):
-        raise HTTPException(status_code=422, detail='یک کوئری فعال انتخاب کنید.')
-    values = payload.model_dump()
-    if existing and 'column_titles' not in payload.model_fields_set and existing.query_id == payload.query_id:
-        values.pop('column_titles')
+        raise HTTPException(status_code=422, detail="یک کوئری فعال انتخاب کنید.")
+
+    values = payload.model_dump(exclude={"dashboard_ids"})
+    if (
+            existing is not None
+            and "column_titles" not in payload.model_fields_set
+            and existing.query_id == payload.query_id
+    ):
+        values.pop("column_titles")
     return values
+
+
+def _sync_placements(widget, payload):
+    if "dashboard_ids" not in payload.model_fields_set:
+        return
+
+    desired = set(payload.dashboard_ids)
+    widget.placements[:] = [p for p in widget.placements if p.dashboard_id in desired]
+    current = {p.dashboard_id for p in widget.placements}
+
+    for ident in desired - current:
+        widget.placements.append(
+            Placement(
+                dashboard_id=ident,
+                grid_pos_x=widget.grid_pos_x,
+                grid_pos_y=widget.grid_pos_y,
+                grid_width=widget.grid_width,
+                grid_height=widget.grid_height,
+                sort_order=widget.sort_order,
+                is_visible=True,
+            )
+        )
 
 
 def _commit_widget(db, widget=None):
@@ -354,17 +471,23 @@ def _commit_widget(db, widget=None):
         db.commit()
         if widget is not None:
             db.refresh(widget)
-    except IntegrityError:
+    except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=409, detail='عملیات به دلیل وابستگی اطلاعات انجام نشد.')
-    except Exception:
+        raise HTTPException(
+            status_code=409,
+            detail="عملیات به دلیل وابستگی اطلاعات انجام نشد.",
+        ) from exc
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail='خطا در ذخیره اطلاعات ویجت.')
+        raise HTTPException(status_code=500, detail="خطا در ذخیره اطلاعات ویجت.") from exc
 
 
-@router.get('/api/admin/dashboard/widgets/dashboards')
-def list_widget_dashboards(db: Session = Depends(get_db)):
-    return list_dashboards(db)
+@router.get("/api/admin/dashboard/widgets/dashboards")
+def list_widget_dashboards(
+        db: Session = Depends(get_db),
+        user: User = Depends(require_admin),
+):
+    return list_dashboards(db, user)
 
 
 class DesignTile(BaseModel):
@@ -382,73 +505,110 @@ class DesignWrite(BaseModel):
     original_ids: list[int] = Field(default_factory=list)
 
 
-@router.post('/api/admin/dashboard/design')
+@router.post("/api/admin/dashboard/design", dependencies=_ADMIN)
 def save_design(payload: DesignWrite, db: Session = Depends(get_db)):
-    from uuid import uuid4
     tiles = payload.tiles
     ids = {tile.id for tile in tiles}
     if not payload.title.strip() or len(ids) != len(tiles):
-        raise HTTPException(422, 'عنوان یا فهرست ویجت‌ها معتبر نیست.')
+        raise HTTPException(status_code=422, detail="عنوان یا فهرست ویجت‌ها معتبر نیست.")
+
     for index, tile in enumerate(tiles):
         if tile.x + tile.width > 12 or any(
-            tile.x < other.x + other.width and other.x < tile.x + tile.width
-            and tile.y < other.y + other.height and other.y < tile.y + tile.height
-            for other in tiles[:index]
+                tile.x < other.x + other.width
+                and other.x < tile.x + tile.width
+                and tile.y < other.y + other.height
+                and other.y < tile.y + tile.height
+                for other in tiles[:index]
         ):
-            raise HTTPException(422, 'محدودهٔ ویجت‌ها باید جدا و داخل شبکه باشد.')
+            raise HTTPException(
+                status_code=422,
+                detail="محدودهٔ ویجت‌ها باید جدا و داخل شبکه باشد.",
+            )
+
     if payload.dashboard_id is None:
-        dashboard = SysDashboard(dashboard_code='design-' + uuid4().hex, layout_type='ADVANCED')
+        dashboard = SysDashboard(
+            dashboard_code="design-" + uuid4().hex,
+            layout_type="ADVANCED",
+        )
         db.add(dashboard)
     else:
-        dashboard = db.query(SysDashboard).filter_by(dashboard_id=payload.dashboard_id, layout_type='ADVANCED').with_for_update().first()
+        dashboard = (
+            db.query(SysDashboard)
+            .filter_by(dashboard_id=payload.dashboard_id, layout_type="ADVANCED")
+            .with_for_update()
+            .first()
+        )
         if dashboard is None:
-            raise HTTPException(404, 'طراحی پیدا نشد.')
+            raise HTTPException(status_code=404, detail="طراحی پیدا نشد.")
+
     dashboard.title = payload.title.strip()
     db.flush()
-    rows = db.query(SysDashboardWidget).filter(
-        (SysDashboardWidget.dashboard_id == dashboard.dashboard_id) | SysDashboardWidget.widget_id.in_(ids)
-    ).order_by(SysDashboardWidget.widget_id).with_for_update().all()
-    current = {row.widget_id for row in rows if row.dashboard_id == dashboard.dashboard_id}
-    available = {row.widget_id: row for row in rows if row.dashboard_id in (None, dashboard.dashboard_id)}
-    if current != set(payload.original_ids) or not ids.issubset(available):
-        raise HTTPException(409, 'فهرست ویجت‌ها تغییر کرده؛ طراحی را دوباره باز کنید.')
+
+    rows = (
+        db.query(Placement)
+        .filter_by(dashboard_id=dashboard.dashboard_id)
+        .with_for_update()
+        .all()
+    )
+    available = {row.widget_id: row for row in rows}
+    current = set(available)
+    existing_ids = {
+        row.widget_id
+        for row in db.query(SysDashboardWidget).filter(SysDashboardWidget.widget_id.in_(ids))
+    }
+    if current != set(payload.original_ids) or not ids.issubset(existing_ids):
+        raise HTTPException(
+            status_code=409,
+            detail="فهرست ویجت‌ها تغییر کرده؛ طراحی را دوباره باز کنید.",
+        )
+
     for widget_id in current - ids:
-        available[widget_id].dashboard_id = None
+        db.delete(available[widget_id])
+
     for tile in tiles:
-        row = available[tile.id]
-        row.dashboard_id = dashboard.dashboard_id
+        row = available.get(tile.id)
+        if row is None:
+            row = Placement(widget_id=tile.id, dashboard_id=dashboard.dashboard_id)
+            db.add(row)
         row.grid_pos_x, row.grid_pos_y = tile.x, tile.y
         row.grid_width, row.grid_height = tile.width, tile.height
+
     _commit_widget(db)
-    return {'dashboardId': dashboard.dashboard_id}
+    return {"dashboardId": dashboard.dashboard_id}
 
 
-@router.get('/api/admin/dashboard/widgets')
+@router.get("/api/admin/dashboard/widgets", dependencies=_ADMIN)
 def list_widgets(db: Session = Depends(get_db)):
     widgets = db.query(SysDashboardWidget).order_by(SysDashboardWidget.widget_id.desc()).all()
     return [_serialize_widget(widget) for widget in widgets]
 
 
-@router.post('/api/admin/dashboard/widgets', status_code=201)
+@router.post("/api/admin/dashboard/widgets", status_code=201, dependencies=_ADMIN)
 def create_widget(payload: WidgetWriteRequest, db: Session = Depends(get_db)):
     widget = SysDashboardWidget(**_widget_values(payload, db))
     db.add(widget)
+    _sync_placements(widget, payload)
     _commit_widget(db, widget)
     return _serialize_widget(widget)
 
 
-@router.put('/api/admin/dashboard/widgets/{widget_id}')
-def update_widget(widget_id: int, payload: WidgetWriteRequest, db: Session = Depends(get_db)):
+@router.put("/api/admin/dashboard/widgets/{widget_id}", dependencies=_ADMIN)
+def update_widget(
+        widget_id: int,
+        payload: WidgetWriteRequest,
+        db: Session = Depends(get_db),
+):
     widget = _widget_or_404(widget_id, db)
     for key, value in _widget_values(payload, db, existing=widget).items():
         setattr(widget, key, value)
+    _sync_placements(widget, payload)
     _commit_widget(db, widget)
     return _serialize_widget(widget)
 
 
-@router.delete('/api/admin/dashboard/widgets/{widget_id}')
+@router.delete("/api/admin/dashboard/widgets/{widget_id}", dependencies=_ADMIN)
 def delete_widget(widget_id: int, db: Session = Depends(get_db)):
     widget = _widget_or_404(widget_id, db)
     db.delete(widget)
     _commit_widget(db)
-    return {'ok': True, 'deleted_widget_id': widget_id}
+    return {"ok": True, "deleted_widget_id": widget_id}

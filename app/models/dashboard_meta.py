@@ -1,5 +1,5 @@
-from sqlalchemy import Column, Integer, String, Boolean, Text, DateTime, func
-from sqlalchemy.orm import declarative_base
+from sqlalchemy import Column, Integer, String, Boolean, Text, DateTime, func, ForeignKey
+from sqlalchemy.orm import declarative_base, relationship
 from sqlalchemy.dialects.postgresql import JSONB
 
 Base = declarative_base()
@@ -27,7 +27,7 @@ class SysDashboardWidget(Base):
     __table_args__ = {"schema": "dashboard_meta"}
 
     widget_id = Column(Integer, primary_key=True)
-    dashboard_id = Column(Integer, nullable=True)
+    placements = relationship("DashboardWidgetPlacement", cascade="all, delete-orphan")
     query_id = Column(Integer, nullable=False)
     widget_title = Column(String(150))
     widget_type = Column(String(50), nullable=False)
@@ -42,6 +42,19 @@ class SysDashboardWidget(Base):
     # اصلاح شده:
     created_at = Column("created_at", DateTime, server_default=func.now())
 
+class DashboardWidgetPlacement(Base):
+    __tablename__ = "dashboard_widget_placements"
+    __table_args__ = {"schema": "dashboard_meta"}
+    dashboard_id = Column(Integer, ForeignKey("dashboard_meta.sys_dashboards.dashboard_id", ondelete="CASCADE"), primary_key=True)
+    widget_id = Column(Integer, ForeignKey("dashboard_meta.sys_dashboard_widgets.widget_id", ondelete="CASCADE"), primary_key=True)
+    grid_pos_x = Column(Integer, nullable=False, default=0)
+    grid_pos_y = Column(Integer, nullable=False, default=0)
+    grid_width = Column(Integer, nullable=False, default=6)
+    grid_height = Column(Integer, nullable=False, default=4)
+    sort_order = Column(Integer, nullable=False, default=0)
+    is_visible = Column(Boolean, nullable=False, default=True)
+
+
 class SysDashboardQuery(Base):
     __tablename__ = "sys_dashboard_queries"
     __table_args__ = {"schema": "dashboard_meta"}
@@ -55,3 +68,4 @@ class SysDashboardQuery(Base):
     is_active = Column("is_active", Boolean, default=True)
     # اصلاح شده:
     created_at = Column("created_at", DateTime, server_default=func.now())
+    parameter_schema = Column(JSONB, nullable=False, default=list, server_default="[]")
