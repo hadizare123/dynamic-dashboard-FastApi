@@ -1,3 +1,8 @@
+from app.local_settings import load_local_settings
+
+load_local_settings()
+
+from app.modules.documents.router import router as documents_router
 from fastapi import FastAPI, Depends
 from app.api.v1.auth import router as auth_router, current_user, csrf_check, ALLOWED_ORIGINS
 from app.api.v1.users import router as users_router
@@ -19,6 +24,7 @@ app.add_middleware(
 # 1. ثبت روترهای داشبورد (بدون prefix)
 app.include_router(auth_router)
 app.include_router(users_router)
+app.include_router(documents_router)
 app.include_router(dashboards_router, dependencies=[Depends(current_user), Depends(csrf_check)])
 
 # 2. ثبت روتر مدیریت کوئری‌ها (با prefix مشخص برای جدا شدن از سایر APIها)

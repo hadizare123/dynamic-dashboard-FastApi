@@ -28,7 +28,8 @@ class SysDashboardWidget(Base):
 
     widget_id = Column(Integer, primary_key=True)
     placements = relationship("DashboardWidgetPlacement", cascade="all, delete-orphan")
-    query_id = Column(Integer, nullable=False)
+    query_id = Column(Integer, nullable=True)
+    excel_table = Column(JSONB(none_as_null=True), nullable=True)
     widget_title = Column(String(150))
     widget_type = Column(String(50), nullable=False)
     grid_pos_x = Column(Integer, default=0)
@@ -65,7 +66,7 @@ class SysDashboardQuery(Base):
     report_title = Column(String(255), nullable=False)
     description = Column(Text)
     sql_text = Column(Text, nullable=False)
+    parameter_schema = Column(JSONB, nullable=False, default=list, server_default="[]")
     is_active = Column("is_active", Boolean, default=True)
     # اصلاح شده:
     created_at = Column("created_at", DateTime, server_default=func.now())
-    parameter_schema = Column(JSONB, nullable=False, default=list, server_default="[]")

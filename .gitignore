@@ -29,3 +29,6 @@ Thumbs.db
 # Archives
 *.rar
 *.zip
+
+# Local personnel archive
+archive_demo/

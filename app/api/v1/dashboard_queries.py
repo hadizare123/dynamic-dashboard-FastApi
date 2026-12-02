@@ -8,6 +8,7 @@ from app.api.v1.auth import csrf_check, require_admin
 from app.api.v1.dashboard_sources import router as sources_router
 from app.Directory.database import get_db
 from app.models.dashboard_meta import SysDashboardQuery
+from app.models.sys_data_source import SysDataSource
 from app.schemas.dashboard_query_parameters import (
     DateParameterDefinition,
     DateParameterRequest,
@@ -129,8 +130,23 @@ def preview_query_columns(
     return _read_columns(db, query, parameters=payload.parameters)
 
 
+def _validate_report_source(db: Session, query: QuerySchema) -> None:
+    source = db.get(SysDataSource, query.source_id)
+    if source is None:
+        raise HTTPException(422, "منبع دادهٔ انتخاب‌شده پیدا نشد.")
+    if source.source_kind == "DATABASE":
+        return
+    if source.source_kind != "HTTP_SERVICE":
+        raise HTTPException(422, "نوع منبع داده یا سرویس انتخاب‌شده پشتیبانی نمی‌شود.")
+    if query.parameter_schema:
+        raise HTTPException(422, "پارامتر تاریخ برای این سرویس پشتیبانی نمی‌شود.")
+    if not source.service_config:
+        raise HTTPException(422, 'ابتدا تنظیمات اتصال سرویس را در منابع داده تکمیل کنید.')
+
+
 @router.post("", response_model=QueryResponse)
 def create_query(query: QuerySchema, db: Session = Depends(get_db)):
+    _validate_report_source(db, query)
     db_query = SysDashboardQuery(**query.model_dump())
     try:
         db.add(db_query)
@@ -151,6 +167,7 @@ def update_query(
         db: Session = Depends(get_db),
 ):
     db_query = get_query(query_id, db)
+    _validate_report_source(db, query)
     for key, value in query.model_dump().items():
         setattr(db_query, key, value)
 

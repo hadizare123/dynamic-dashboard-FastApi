@@ -1,8 +1,10 @@
-from sqlalchemy import Column, Integer, String, Text, Boolean, TIMESTAMP
+from sqlalchemy import Boolean, Column, Integer, String, Text, TIMESTAMP, text
 from sqlalchemy.orm import declarative_base
+from sqlalchemy.dialects.postgresql import JSONB
 
-# تعریف Base مستقیماً همین‌جا (یا از جایی که تو پروژه‌ات تعریف شده import کن)
+
 Base = declarative_base()
+
 
 class SysDataSource(Base):
     __tablename__ = "sys_data_sources"
@@ -11,8 +13,11 @@ class SysDataSource(Base):
     source_id = Column(Integer, primary_key=True, index=True)
     source_key = Column(String(50), nullable=False, unique=True)
     display_name = Column(String(100), nullable=False)
-    db_type = Column(String(50), nullable=False)
-    jdbc_url = Column(Text, nullable=False)
+    source_kind = Column(String(20), nullable=False, server_default=text("'DATABASE'"))
+    service_key = Column(String(50))
+    service_config = Column(JSONB)
+    db_type = Column(String(50))
+    jdbc_url = Column(Text)
     username = Column(String(100))
     password_enc = Column(Text)
     pool_min_idle = Column(Integer, default=2)
