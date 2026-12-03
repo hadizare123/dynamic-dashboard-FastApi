@@ -1,9 +1,22 @@
 """HTTP entry points for the document archive."""
 from fastapi import APIRouter, Depends, Response, Query
-from app.api.v1.auth import current_user
+from app.api.v1.auth import current_user, require_admin, csrf_check
+from pydantic import BaseModel, Field
+from . import settings
 from . import service
 
 router = APIRouter(prefix='/api/documents', tags=['Document archive'], dependencies=[Depends(current_user)])
+
+class ArchiveSettings(BaseModel):
+    root_path: str = Field(min_length=1, max_length=4096)
+
+@router.get('/settings', dependencies=[Depends(require_admin)])
+def get_settings():
+    return {'root_path': str(settings.archive_root()), 'locations': settings.allowed_roots()}
+
+@router.put('/settings', dependencies=[Depends(require_admin), Depends(csrf_check)])
+def update_settings(payload: ArchiveSettings):
+    return {'root_path': str(settings.save_root(payload.root_path))}
 
 @router.get('/tree')
 def get_tree(response: Response, page: int = Query(1, ge=1),

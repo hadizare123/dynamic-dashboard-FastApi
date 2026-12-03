@@ -200,6 +200,8 @@ def update_dashboard_endpoint(
 
     changes = payload.model_dump(exclude_unset=True)
     changes.update(dashboard_code=clean_code, title=clean_title)
+    if dashboard.layout_type == "ADVANCED":
+        changes.pop("layout_type", None)
     for key, value in changes.items():
         setattr(dashboard, key, value)
 

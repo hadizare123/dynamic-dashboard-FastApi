@@ -8,8 +8,7 @@ from fastapi.responses import FileResponse
 EXTENSIONS = {'.pdf', '.jpg', '.jpeg', '.png'}
 
 
-def archive_root():
-    return Path(os.getenv('DOCUMENT_ARCHIVE_ROOT', str(Path(__file__).resolve().parents[3] / 'archive_demo'))).resolve()
+from .settings import archive_root
 
 
 def archive_path(relative):

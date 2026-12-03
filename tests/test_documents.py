@@ -14,7 +14,7 @@ def test_archive_requires_login():
 def test_archive_files_and_traversal(tmp_path,monkeypatch):
     import pymupdf
     from PIL import Image
-    monkeypatch.setenv('DOCUMENT_ARCHIVE_ROOT',str(tmp_path))
+    monkeypatch.setattr('app.modules.documents.service.archive_root', lambda: tmp_path)
     folder=tmp_path/'0000000001_نمونه'/'تحصیلات'
     folder.mkdir(parents=True)
     Image.new('RGB',(600,800),'white').save(folder/'sample.jpg')
@@ -45,7 +45,7 @@ def test_archive_files_and_traversal(tmp_path,monkeypatch):
 
 
 def test_personnel_pagination_and_search(tmp_path, monkeypatch):
-    monkeypatch.setenv('DOCUMENT_ARCHIVE_ROOT', str(tmp_path))
+    monkeypatch.setattr('app.modules.documents.service.archive_root', lambda: tmp_path)
     for i in range(103):
         (tmp_path / f'{i:010d}_نمونه').mkdir()
     app.dependency_overrides[current_user] = lambda: SimpleNamespace(user_id=1)
@@ -71,7 +71,7 @@ def test_hundred_thousand_personnel_without_descending(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from fastapi import Response
     from app.modules.documents import service
-    monkeypatch.setenv('DOCUMENT_ARCHIVE_ROOT', str(tmp_path))
+    monkeypatch.setattr('app.modules.documents.service.archive_root', lambda: tmp_path)
     entries = (SimpleNamespace(name=f'{i:010d}', path=str(tmp_path / str(i)),
                 is_symlink=lambda:False, is_dir=lambda **kw:True) for i in range(100000))
     monkeypatch.setattr(service.os, 'scandir', lambda _:nullcontext(entries))

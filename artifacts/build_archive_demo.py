@@ -13,8 +13,9 @@ register_persian_fonts()
 root = Path(__file__).resolve().parents[1] / 'archive_demo'
 names = ['علی نمونه', 'مریم آزمایشی', 'رضا نمونه', 'سارا آزمایشی', 'امیر نمونه', 'نگار آزمایشی']
 categories = [('اطلاعات تحصیلات', 'مدرک تحصیلی'), ('اطلاعات شناسنامه', 'صفحه شناسنامه'), ('کارت ملی', 'تصویر کارت ملی')]
-for index, name in enumerate(names, 1):
-    identifier = f'00000000{index:02d}'
+for index in range(1, 1001):
+    identifier = f'{index:010d}'
+    name = names[(index - 1) % len(names)]
     for category, title in categories:
         folder = root / f'{identifier}_{name}' / category
         folder.mkdir(parents=True, exist_ok=True)
@@ -36,4 +37,4 @@ for index, name in enumerate(names, 1):
             assert doc.page_count == 1
             if not jpg.exists():
                 doc[0].get_pixmap(matrix=fitz.Matrix(1,1),alpha=False).save(str(jpg))
-print('Created 6 personnel folders, 18 PDF and 18 JPG files.')
+print('Demo archive ready: 1000 personnel.')
