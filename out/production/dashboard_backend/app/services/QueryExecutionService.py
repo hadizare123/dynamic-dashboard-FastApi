@@ -1,71 +1,109 @@
-# app/services/QueryExecutionService.py
-from sqlalchemy import create_engine, text
+from sqlalchemy import Date, bindparam, create_engine, text
+
 from app.models.sys_data_source import SysDataSource
+from app.schemas.dashboard_query_parameters import (
+    QueryParameterError,
+    validate_date_parameters,
+)
+from app.services.dashboard_query_sql import sql_bind_names
+from app.services.database_source import source_engine
+
 
 class QueryExecutionService:
-    def execute_query(self, db_meta, query_obj):
-        """
-        اجرای کوئری‌های بیزینسی روی دیتاسورس‌های هدف با پشتیبانی از Pool،
-        احراز هویت استاندارد و تنظیمات Timeout امن برای PostgreSQL.
-        """
-        # ۱. پیدا کردن دیتاسورس مربوطه بر اساس source_id (منطبق با ساختار جاوا)
-        source = db_meta.query(SysDataSource).filter(
-            SysDataSource.source_id == query_obj.source_id
-        ).first()
-
+    def execute_query(
+            self,
+            db_meta,
+            query_obj,
+            *,
+            columns_only=False,
+            parameters=None,
+    ):
+        source = (
+            db_meta.query(SysDataSource)
+            .filter(SysDataSource.source_id == query_obj.source_id)
+            .first()
+        )
         if not source:
-            raise Exception(f"DataSource with ID {query_obj.source_id} پیدا نشد!")
-
+            raise ValueError(f"منبع داده با شناسهٔ {query_obj.source_id} پیدا نشد.")
         if hasattr(source, "is_active") and not source.is_active:
-            raise Exception(f"DataSource with ID {query_obj.source_id} غیرفعال است!")
+            raise ValueError(f"منبع داده با شناسهٔ {query_obj.source_id} غیرفعال است.")
+
+        schema = getattr(query_obj, "parameter_schema", None) or []
+        if source.source_kind == "HTTP_SERVICE":
+            return self._execute_service(source, query_obj, schema, parameters, columns_only)
+        if source.source_kind != "DATABASE":
+            raise ValueError("نوع منبع داده پشتیبانی نمی‌شود.")
+
+        sql = query_obj.sql_text.strip()
+        statement = text(sql)
+        values = {}
+
+        if schema or parameters is not None:
+            if parameters is None:
+                raise QueryParameterError("ابتدا تاریخ‌های ویجت را اعمال کنید.")
+
+            values = validate_date_parameters(schema, parameters)
+
+            try:
+                names = sql_bind_names(sql)
+            except ValueError as exc:
+                raise QueryParameterError(str(exc)) from exc
+
+            if names != values.keys():
+                raise QueryParameterError(
+                    "نام پارامترهای تعریف‌شده با پارامترهای SQL هماهنگ نیست."
+                )
+
+            statement = statement.bindparams(
+                *(bindparam(name, type_=Date()) for name in values)
+            )
 
         if not source.jdbc_url:
-            raise Exception("مقدار jdbc_url برای این دیتاسورس خالی است!")
-
+            raise ValueError("مقدار jdbc_url برای این منبع داده خالی است.")
         if not source.username:
-            raise Exception("نام کاربری (username) دیتاسورس خالی است!")
+            raise ValueError("نام کاربری منبع داده خالی است.")
 
-        # ۲. تبدیل فرمت JDBC به فرمت استاندارد SQLAlchemy
-        # مثال: jdbc:postgresql://localhost:5432/sales_target_db -> postgresql://localhost:5432/sales_target_db
-        db_url = source.jdbc_url.replace("jdbc:", "")
 
-        # ۳. مدیریت و اعتبارسنجی Timeout
-        timeout_seconds = getattr(query_obj, "timeout_seconds", None) or 15
         try:
-            timeout_seconds = int(timeout_seconds)
+            timeout_seconds = int(getattr(query_obj, "timeout_seconds", None) or 15)
         except (TypeError, ValueError):
             timeout_seconds = 15
-
         if timeout_seconds <= 0:
             timeout_seconds = 15
-
         timeout_ms = timeout_seconds * 1000
 
-        # ۴. ساخت انجین اتصال با انتقال امن پسورد در connect_args
-        engine = create_engine(
-            db_url,
-            connect_args={
-                "user": source.username,
-                "password": source.password_enc  # پسورد به صورت متن ساده (Plaintext)
-            },
-            pool_pre_ping=True,
-            pool_size=getattr(source, "pool_min_idle", None) or 2,
-            max_overflow=(getattr(source, "pool_max_size", None) or 10) - (getattr(source, "pool_min_idle", None) or 2)
-        )
+        engine = source_engine(source, timeout_seconds)
 
         try:
-            # ۵. اجرای کوئری در بستر یک Transaction با SET LOCAL امن
-            with engine.begin() as conn:
-                # استفاده از مقدار امن‌سازی شده و تبدیل شده به عدد صحیح (جلوگیری از خطای syntax در PG)
-                conn.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
+            with engine.connect() as conn:
+                if engine.dialect.name in ('postgresql', 'oracle'):
+                    conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                if engine.dialect.name == 'postgresql':
+                    conn.execute(text(f"SET LOCAL statement_timeout = {timeout_ms}"))
 
-                # اجرای کوئری اصلی ویجت
-                sql_text = query_obj.sql_text.strip()
-                result = conn.execute(text(sql_text))
+                with conn.execution_options(stream_results=True).execute(
+                        statement, values
+                ) as result:
+                    columns = list(result.keys())
+                    if len(columns) != len(set(columns)):
+                        raise ValueError(
+                            "نام ستون‌های خروجی تکراری است؛ "
+                            "برای هر ستون نام مستعار یکتا تعیین کنید."
+                        )
 
-                # ۶. تبدیل نتایج به لیست دیکشنری برای استفاده در لایه‌های جلو
-                return [dict(row._mapping) for row in result]
-
+                    rows = (
+                        [] if columns_only else [dict(row._mapping) for row in result]
+                    )
+                    return columns, rows
         finally:
-            # آزادسازی منابع انجین موقت
             engine.dispose()
+
+    @staticmethod
+    def _execute_service(source, query_obj, schema, parameters, columns_only):
+        if not source.service_config:
+            raise ValueError('تنظیمات اتصال سرویس را در منابع داده تکمیل کنید.')
+        if schema or parameters:
+            raise QueryParameterError('پارامتر تاریخ برای این سرویس تعریف نشده است.')
+        from app.services.http_source import fetch_http_report
+        columns, rows = fetch_http_report(source)
+        return columns, [] if columns_only else rows

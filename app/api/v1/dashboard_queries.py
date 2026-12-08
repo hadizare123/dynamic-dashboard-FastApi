@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
 from app.api.v1.auth import csrf_check, require_admin
+from app.api.v1.dashboard_query_builder import router as builder_router
 from app.api.v1.dashboard_sources import router as sources_router
 from app.Directory.database import get_db
 from app.models.dashboard_meta import SysDashboardQuery
@@ -25,6 +26,7 @@ router = APIRouter(
 
 
 router.include_router(sources_router)
+router.include_router(builder_router)
 
 
 class QueryFields(BaseModel):
