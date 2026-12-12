@@ -3,16 +3,66 @@
 from contextlib import contextmanager
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.Directory.database import get_db
 from app.models.sys_data_source import SysDataSource
+from app.services.dashboard_canvas_sql import CanvasPlan, compile_canvas
+from app.services.dashboard_manual_preview import check_manual_source, manual_select
 from app.services.dashboard_query_builder import BuilderError, open_catalog
 
 
 # The parent dashboard_queries router enforces require_admin and csrf_check.
 router = APIRouter(prefix="/builder")
+
+
+class ManualPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sql: str = Field(min_length=1, max_length=65_536)
+
+
+def _preview_rows(conn, sql, *, manual=False):
+    try:
+        if manual:
+            if conn.dialect.name == "postgresql":
+                conn.exec_driver_sql("SET LOCAL standard_conforming_strings = on")
+                conn = conn.execution_options(stream_results=True, max_row_buffer=101)
+            # No bind processing: preserve percent signs and colons in editor SQL.
+            result_context = conn.exec_driver_sql(sql, execution_options={"no_parameters": True})
+        else:
+            result_context = conn.exec_driver_sql(sql)
+        with result_context as result:
+            columns = list(result.keys())
+            rows = result.fetchmany(101)
+            return {
+                'columns': columns,
+                'rows': [[None if value is None else str(value)[:4000] for value in row] for row in rows[:100]],
+                'more': len(rows) > 100,
+            }
+    except SQLAlchemyError:
+        detail = 'اجرای کوئری روی این منبع ممکن نشد.'
+        if manual:
+            detail += ' نحو SQL، نام جدول‌ها و ستون‌ها و دسترسی حساب منبع را بررسی کنید. برای پیش‌نمایش به‌جای پارامترهای فرم مقدار نمونه بنویسید.'
+        raise HTTPException(422, detail) from None
+
+
+@router.post("/sources/{source_id}/preview")
+def preview_canvas(source_id: int, payload: CanvasPlan, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    with _catalog(db, source_id) as catalog:
+        sql = compile_canvas(payload, catalog, limit=101)
+        return _preview_rows(catalog.inspector.bind, sql)
+
+
+@router.post("/sources/{source_id}/preview-sql")
+def preview_manual_sql(source_id: int, payload: ManualPreview, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    with _catalog(db, source_id) as catalog:
+        check_manual_source(catalog.dialect, source_id)
+        sql = manual_select(payload.sql, catalog.dialect)
+        return _preview_rows(catalog.inspector.bind, sql, manual=True)
 
 
 @contextmanager

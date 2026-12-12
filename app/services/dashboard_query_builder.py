@@ -155,7 +155,7 @@ class Catalog:
             keys.append({'schema': owner, 'relation': target, 'columns': local, 'referred_columns': remote})
         return keys
 
-    def columns(self, schema, relation, *, include_labels=False):
+    def _reflect_columns(self, schema, relation):
         actual_schema = self.schema(schema)
         actual_relation = next((item for item in self.relations(actual_schema) if item.name == relation), None)
         if actual_relation is None:
@@ -163,11 +163,27 @@ class Catalog:
         reflected_schema = self._reflection_schema(actual_schema)
         reflected = [row for row in self.inspector.get_columns(actual_relation.name, schema=reflected_schema)
                      if _identifier_ok(row['name'])]
+        return actual_schema, actual_relation, reflected_schema, reflected
+
+    def _sql_name(self, name):
+        if self.dialect == 'oracle':
+            return str(self.inspector.bind.dialect.denormalize_name(name))
+        return str(name)
+
+    def query_relation(self, schema, relation):
+        actual_schema, actual_relation, _, reflected = self._reflect_columns(schema, relation)
+        return (self._sql_name(actual_schema), self._sql_name(actual_relation.name),
+                {row['name']: (self._sql_name(row['name']), _column_kind(row['type'], self.dialect)) for row in reflected})
+
+    def columns(self, schema, relation, *, include_labels=False):
+        actual_schema, actual_relation, reflected_schema, reflected = self._reflect_columns(schema, relation)
         if not include_labels:
             return [Column(row['name'], _column_kind(row['type'], self.dialect)) for row in reflected]
         return {
+            'sql_schema': self._sql_name(actual_schema),
+            'sql_relation': self._sql_name(actual_relation.name),
             'relation_label': _display_comment(self._relation_comment(reflected_schema, actual_relation)),
-            'columns': [{'name': row['name'], 'kind': _column_kind(row['type'], self.dialect),
+            'columns': [{'name': row['name'], 'sql_name': self._sql_name(row['name']), 'kind': _column_kind(row['type'], self.dialect),
                          'label': _display_comment(row.get('comment'))} for row in reflected],
             'foreign_keys': self._foreign_keys(reflected_schema, actual_relation, {row['name'] for row in reflected}),
         }
