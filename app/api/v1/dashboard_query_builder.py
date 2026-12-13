@@ -9,6 +9,9 @@ from sqlalchemy.orm import Session
 
 from app.Directory.database import get_db
 from app.models.sys_data_source import SysDataSource
+from app.services.dashboard_canvas_assistant import (
+    AssistantRequest, AssistantUnavailable, build_scope, propose, validate_proposal,
+)
 from app.services.dashboard_canvas_sql import CanvasPlan, compile_canvas
 from app.services.dashboard_manual_preview import check_manual_source, manual_select
 from app.services.dashboard_query_builder import BuilderError, open_catalog
@@ -54,6 +57,24 @@ def preview_canvas(source_id: int, payload: CanvasPlan, response: Response, db: 
     with _catalog(db, source_id) as catalog:
         sql = compile_canvas(payload, catalog, limit=101)
         return _preview_rows(catalog.inspector.bind, sql)
+
+
+@router.post("/sources/{source_id}/assistant/propose")
+def assistant_propose(source_id: int, payload: AssistantRequest, response: Response, db: Session = Depends(get_db)):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        with _catalog(db, source_id) as catalog:
+            prepared = build_scope(payload, catalog)
+        # Don't hold a database connection while waiting for the model.
+        reply = propose(payload, *prepared)
+        if reply['status'] == 'plan':
+            with _catalog(db, source_id) as catalog:
+                validate_proposal(reply, catalog)
+        return reply
+    except AssistantUnavailable as exc:
+        raise HTTPException(503, str(exc)) from None
+    except BuilderError as exc:
+        raise HTTPException(422, str(exc)) from None
 
 
 @router.post("/sources/{source_id}/preview-sql")

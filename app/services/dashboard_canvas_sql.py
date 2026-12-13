@@ -10,7 +10,7 @@ from app.services.dashboard_query_builder import BuilderError
 Key = Annotated[int, Field(ge=1, le=1_000_000_000)]
 Name = Annotated[str, Field(min_length=1, max_length=256)]
 NUMBER = r'-?[0-9]{1,18}(?:\.[0-9]{1,10})?'
-Aggregate = Literal['', 'COUNT', 'COUNT_DISTINCT', 'SUM', 'AVG', 'MIN', 'MAX']
+Aggregate = Literal['', 'COUNT', 'COUNT_ALL', 'COUNT_DISTINCT', 'SUM', 'AVG', 'MIN', 'MAX']
 
 
 class Model(BaseModel):
@@ -69,6 +69,8 @@ class CanvasPlan(Model):
 
 
 def expression_sql(column, aggregate):
+    if aggregate == 'COUNT_ALL':
+        return 'COUNT(*)'
     if aggregate == 'COUNT_DISTINCT':
         return f'COUNT(DISTINCT {column})'
     return f'{aggregate}({column})' if aggregate else column
@@ -116,7 +118,7 @@ def compile_canvas(plan, catalog, *, limit=None):
     for field in plan.fields:
         column, kind = resolve(field)
         agg = field.aggregate
-        if (agg in {'SUM', 'AVG'} and kind != 'number') or (agg and kind == 'other'):
+        if (agg in {'SUM', 'AVG'} and kind != 'number') or (agg and agg != 'COUNT_ALL' and kind == 'other'):
             raise BuilderError('تابع تجمعی با نوع ستون سازگار نیست.')
         if grouped and not agg and field.identity() not in group_ids:
             raise BuilderError('در کوئری گروهی، هر ستون خروجی باید گروه‌بندی شود یا تابع تجمعی داشته باشد.')
@@ -128,7 +130,7 @@ def compile_canvas(plan, catalog, *, limit=None):
         fields.append(expr)
         emitted.add(field.expression_id())
         if field.having:
-            if not agg or (agg not in {'COUNT', 'COUNT_DISTINCT'} and kind != 'number'):
+            if not agg or (agg not in {'COUNT', 'COUNT_ALL', 'COUNT_DISTINCT'} and kind != 'number'):
                 raise BuilderError('شرط HAVING فقط برای خروجی تجمعی عددی مجاز است.')
             if not re.fullmatch(NUMBER, field.having.value):
                 raise BuilderError('مقدار HAVING باید یک عدد معتبر باشد.')
@@ -141,7 +143,7 @@ def compile_canvas(plan, catalog, *, limit=None):
     for term in sort_terms:
         column, kind = resolve(term)
         sort_id = term.expression_id()
-        if kind == 'other' or sort_id in sorted_ids:
+        if (kind == 'other' and term.aggregate != 'COUNT_ALL') or sort_id in sorted_ids:
             raise BuilderError('عبارت مرتب‌سازی نامعتبر یا تکراری است.')
         if ((plan.distinct and fields) or term.aggregate) and sort_id not in emitted:
             raise BuilderError('عبارت مرتب‌سازی باید در خروجی انتخاب شده باشد.')
