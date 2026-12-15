@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
 from app.api.v1.auth import current_user, require_admin, csrf_check
 from pydantic import BaseModel, Field
-from . import categories, pdf_approval, pdf_conversion, service, settings
+from . import categories, pdf_approval, pdf_conversion, registered_archive, service, settings
 
 router = APIRouter(prefix='/api/documents', tags=['Document archive'], dependencies=[Depends(current_user)])
 router.include_router(categories.make_router(require_admin, csrf_check))
@@ -50,26 +50,27 @@ class PdfApproval(BaseModel):
     category_id: int = Field(gt=0)
 
 
-@router.post('/pdf/approve', dependencies=[Depends(require_admin), Depends(csrf_check)])
-def approve_pdf(payload: PdfApproval):
+@router.post('/pdf/approve', dependencies=[Depends(csrf_check)])
+def approve_pdf(payload: PdfApproval, actor=Depends(require_admin)):
     cfg = settings.get_settings()
     if not cfg['pdf_root_path'] or not cfg['root_path']:
         raise HTTPException(409, 'ابتدا هر دو مسیر را در تنظیمات بایگانی بررسی کنید.')
-    return pdf_approval.approve_pdf(payload.path, payload.category_id, Path(cfg['pdf_root_path']), Path(cfg['root_path']))
+    return pdf_approval.approve_pdf(payload.path, payload.category_id, Path(cfg['pdf_root_path']),
+                                    Path(cfg['root_path']), user_id=actor.user_id)
 
 @router.get('/tree')
 def get_tree(response: Response, page: int = Query(1, ge=1),
              page_size: int = Query(50, ge=1, le=100),
              search: str = Query('', max_length=200), path: str = ''):
-    return service.tree(response, page=page, page_size=page_size, search=search, path=path)
+    return registered_archive.tree(response, page=page, page_size=page_size, search=search, path=path)
 
 @router.get('/file')
 def get_file(path: str):
-    return service.file(path)
+    return service.file(path, registered=True)
 
 @router.get('/thumbnail')
 def get_thumbnail(path: str):
-    return service.thumbnail(path)
+    return service.thumbnail(path, registered=True)
 
 
 @router.get('/pdf/tree', dependencies=[Depends(require_admin)])

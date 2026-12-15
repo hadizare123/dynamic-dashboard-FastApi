@@ -256,14 +256,22 @@ def document(relative, *, pdf=False):
     return path
 
 
-def file(path: str, *, pdf=False):
-    target = document(path, pdf=pdf)
+def file(path: str, *, pdf=False, registered=False):
+    if registered:
+        from .registered_archive import document as registered_document
+        target = registered_document(path)
+    else:
+        target = document(path, pdf=pdf)
     return FileResponse(target, filename=target.name, content_disposition_type='inline',
                         headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
 
-def thumbnail(path: str, *, pdf=False):
-    target = document(path, pdf=pdf)
+def thumbnail(path: str, *, pdf=False, registered=False):
+    if registered:
+        from .registered_archive import document as registered_document
+        target = registered_document(path)
+    else:
+        target = document(path, pdf=pdf)
     if target.stat().st_size > 50*1024*1024:
         raise HTTPException(413, 'حجم فایل برای پیش‌نمایش بیش از حد مجاز است.')
     try:

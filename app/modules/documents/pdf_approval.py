@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import Column, MetaData, String, Table, Text, insert, select
+from sqlalchemy import BigInteger, Column, DateTime, MetaData, String, Table, Text, func, insert, select
 from sqlalchemy.exc import IntegrityError, ProgrammingError, SQLAlchemyError
 
 from .categories import categories
@@ -21,6 +21,8 @@ archive_files = Table(
     Column('personnel_number', String(32), nullable=False),
     Column('file_path', Text, primary_key=True),
     Column('tag_code', String(50), nullable=False),
+    Column('inserted_at', DateTime(timezone=True), server_default=func.now()),
+    Column('user_id', BigInteger),
 )
 
 
@@ -128,7 +130,7 @@ def _identity(path: Path):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def approve_pdf(relative: str, category_id: int, pdf_root: Path, main_root: Path):
+def approve_pdf(relative: str, category_id: int, pdf_root: Path, main_root: Path, *, user_id: int):
     number, source = _source_file(pdf_root, relative)
     conflict = 'یک PDF هم‌نام در مقصد وجود دارد؛ هیچ فایلی بازنویسی نشد.'
     published = False
@@ -163,7 +165,7 @@ def approve_pdf(relative: str, category_id: int, pdf_root: Path, main_root: Path
                         or not _same_pdf(source, target)):
                     raise HTTPException(409, conflict)
             else:
-                conn.execute(insert(archive_files).values(**record))
+                conn.execute(insert(archive_files).values(**record, user_id=user_id))
                 _publish(source, target)
                 published = True
         # Mark the source only after the database transaction has committed.

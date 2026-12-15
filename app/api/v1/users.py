@@ -6,10 +6,11 @@ from sqlalchemy.orm import Session
 from app.Directory.database import get_db
 from app.models.auth import User, LoginSession
 from app.api.v1.auth import require_admin, csrf_check
+from app.api.v1.roles import router as roles_router
 from app.services.passwords import hash_password
 
 
-router = APIRouter(prefix="/api/admin/users", tags=["Users"], dependencies=[Depends(require_admin), Depends(csrf_check)])
+users_router = APIRouter(prefix="/api/admin/users", tags=["Users"], dependencies=[Depends(require_admin), Depends(csrf_check)])
 
 
 class UserWrite(BaseModel):
@@ -39,12 +40,12 @@ def commit(db):
         raise HTTPException(409, "این نام کاربری قبلاً ثبت شده است.")
 
 
-@router.get("")
+@users_router.get("")
 def list_users(db: Session = Depends(get_db)):
     return [serialize(user) for user in db.query(User).order_by(User.user_id).all()]
 
 
-@router.post("", status_code=201)
+@users_router.post("", status_code=201)
 def create_user(payload: UserWrite, db: Session = Depends(get_db)):
     if payload.password is None:
         raise HTTPException(422, "برای کاربر جدید رمز عبور وارد کنید.")
@@ -55,7 +56,7 @@ def create_user(payload: UserWrite, db: Session = Depends(get_db)):
     return serialize(user)
 
 
-@router.put("/{user_id}")
+@users_router.put("/{user_id}")
 def update_user(user_id: int, payload: UserWrite, db: Session = Depends(get_db), actor: User = Depends(require_admin)):
     user = db.get(User, user_id)
     if user is None:
@@ -66,7 +67,11 @@ def update_user(user_id: int, payload: UserWrite, db: Session = Depends(get_db),
     user.is_active = payload.isActive
     if payload.password is not None:
         user.password_hash = hash_password(payload.password)
-    if payload.password is not None or not user.is_active:
-        db.query(LoginSession).filter_by(user_id=user_id).delete(synchronize_session=False)
     commit(db)
     return serialize(user)
+
+
+# Keep the existing entry point: the application already mounts users.router.
+router = APIRouter()
+router.include_router(users_router)
+router.include_router(roles_router)
