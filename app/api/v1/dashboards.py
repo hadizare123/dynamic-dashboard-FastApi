@@ -9,7 +9,7 @@ from pydantic.alias_generators import to_camel
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, defer
 
-from app.api.v1.auth import csrf_check, current_user, require_admin
+from app.api.v1.auth import csrf_check, current_user, require_admin, require_system
 from app.Directory.database import get_db
 from app.models.auth import User
 from app.models.dashboard_meta import SysDashboard, SysDashboardQuery, SysDashboardWidget
@@ -18,7 +18,7 @@ from app.schemas.dashboard_query_parameters import DateParameterRequest, QueryPa
 from app.services.QueryExecutionService import QueryExecutionService
 from app.services.widget_excel import ExcelImportError, ExcelTable, MAX_FILE, read_excel_table
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_system("dashboard"))])
 logger = logging.getLogger(__name__)
 _ADMIN = [Depends(require_admin), Depends(csrf_check)]
 

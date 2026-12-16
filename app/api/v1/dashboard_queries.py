@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.orm import Session
 
-from app.api.v1.auth import csrf_check, require_admin
+from app.api.v1.auth import csrf_check, require_admin, require_system
 from app.api.v1.dashboard_query_builder import router as builder_router
 from app.api.v1.dashboard_sources import router as sources_router
 from app.Directory.database import get_db
@@ -21,7 +21,7 @@ from app.services.QueryExecutionService import QueryExecutionService
 router = APIRouter(
     prefix="/api/admin/dashboard/queries",
     tags=["Dashboard Queries"],
-    dependencies=[Depends(require_admin), Depends(csrf_check)],
+    dependencies=[Depends(require_system("dashboard")), Depends(require_admin), Depends(csrf_check)],
 )
 
 

@@ -7,6 +7,8 @@ from app.Directory.database import get_db
 from app.models.auth import User, LoginSession
 from app.api.v1.auth import require_admin, csrf_check
 from app.api.v1.roles import router as roles_router
+from app.api.v1.resources import router as resources_router
+from app.api.v1.role_permissions import router as role_permissions_router
 from app.services.passwords import hash_password
 
 
@@ -75,3 +77,5 @@ def update_user(user_id: int, payload: UserWrite, db: Session = Depends(get_db),
 router = APIRouter()
 router.include_router(users_router)
 router.include_router(roles_router)
+router.include_router(resources_router)
+router.include_router(role_permissions_router)

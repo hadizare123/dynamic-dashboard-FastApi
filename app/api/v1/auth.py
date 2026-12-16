@@ -5,11 +5,13 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.Directory.database import get_db
-from app.models.auth import User, LoginSession, LoginLimit
+from app.models.auth import User, LoginSession, LoginLimit, UserRole
+from app.models.resources import AccessLevel, Resource, ResourceType, RoleResource
 from app.services.passwords import hash_password, verify_password
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
@@ -49,6 +51,42 @@ def require_admin(user: User = Depends(current_user)):
 
 def public_user(user):
     return {"userId": user.user_id, "username": user.username, "isAdmin": user.is_admin}
+
+
+SYSTEM_CODES = ("dashboard", "archive")
+SYSTEM_ACCESS_ENABLED = os.getenv("DASHBOARD_ENFORCE_SYSTEM_ACCESS", "").strip().lower() in {"1", "true"}
+
+
+def allowed_systems(db: Session, user: User) -> list[str]:
+    if not SYSTEM_ACCESS_ENABLED:
+        return list(SYSTEM_CODES)
+
+    stmt = (
+        select(Resource.resource_code)
+        .join(RoleResource, RoleResource.resource_id == Resource.resource_id)
+        .join(UserRole, UserRole.role_id == RoleResource.role_id)
+        .where(
+            UserRole.user_id == user.user_id,
+            RoleResource.access_level == AccessLevel.OPEN,
+            Resource.resource_type == ResourceType.SYSTEM.value,
+            Resource.is_active.is_(True),
+            Resource.parent_id.is_(None),
+            Resource.resource_code.in_(SYSTEM_CODES),
+        )
+        .distinct()
+    )
+    return list(db.scalars(stmt.order_by(Resource.resource_code)))
+
+
+def require_system(code: str):
+    if code not in SYSTEM_CODES:
+        raise ValueError(f"Unknown system: {code}")
+
+    def check(user: User = Depends(current_user), db: Session = Depends(get_db)):
+        if code not in allowed_systems(db, user):
+            raise HTTPException(403, "نقش‌های شما مجوز ورود به این سامانه را ندارند.")
+
+    return check
 
 
 class LoginRequest(BaseModel):
@@ -96,9 +134,9 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
 
 
 @router.get("/me")
-def me(response: Response, user: User = Depends(current_user)):
+def me(response: Response, user: User = Depends(current_user), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return public_user(user)
+    return {**public_user(user), "allowedSystems": allowed_systems(db, user)}
 
 
 @router.post("/logout", dependencies=[Depends(csrf_check)])

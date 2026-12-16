@@ -4,11 +4,11 @@ from tempfile import SpooledTemporaryFile
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from starlette.concurrency import run_in_threadpool
-from app.api.v1.auth import current_user, require_admin, csrf_check
+from app.api.v1.auth import require_admin, csrf_check, require_system
 from pydantic import BaseModel, Field
 from . import categories, pdf_approval, pdf_conversion, registered_archive, service, settings
 
-router = APIRouter(prefix='/api/documents', tags=['Document archive'], dependencies=[Depends(current_user)])
+router = APIRouter(prefix='/api/documents', tags=['Document archive'], dependencies=[Depends(require_system('archive'))])
 router.include_router(categories.make_router(require_admin, csrf_check))
 
 class ArchiveSettings(BaseModel):

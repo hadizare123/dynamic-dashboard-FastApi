@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Path, Response
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, Response
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -26,9 +26,12 @@ class RoleWrite(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
-class UserRoleWrite(BaseModel):
-    userId: int = Field(gt=0, le=2147483647)
+class UserRoleUpdate(BaseModel):
     roleId: int = Field(gt=0, le=2147483647)
+
+
+class UserRoleWrite(UserRoleUpdate):
+    userId: int = Field(gt=0, le=2147483647)
 
 
 def serialize_role(role):
@@ -80,17 +83,20 @@ def update_role(role_id: Id, payload: RoleWrite, db: Session = Depends(get_db)):
 def delete_role(role_id: Id, db: Session = Depends(get_db)):
     role = find_role(db, role_id)
     db.delete(role)
-    commit(db, "این نقش به کاربر تخصیص داده شده است. ابتدا تخصیص‌های آن را بردارید.")
+    commit(db, "این نقش به کاربر یا منبع متصل است. ابتدا تخصیص‌های آن را بردارید.")
     return Response(status_code=204)
 
 
 @router.get("/user-roles")
-def list_user_roles(db: Session = Depends(get_db)):
+def list_user_roles(db: Session = Depends(get_db),
+                    user_id: Annotated[int | None, Query(alias="userId", gt=0, le=2147483647)] = None):
     rows = (db.query(User, Role).select_from(UserRole)
             .join(User, User.user_id == UserRole.user_id)
-            .join(Role, Role.role_id == UserRole.role_id)
-            .order_by(User.username, Role.title, Role.role_id))
-    return [serialize_assignment(user, role) for user, role in rows]
+            .join(Role, Role.role_id == UserRole.role_id))
+    if user_id is not None:
+        rows = rows.filter(UserRole.user_id == user_id)
+    return [serialize_assignment(user, role)
+            for user, role in rows.order_by(User.username, Role.title, Role.role_id)]
 
 
 @router.post("/user-roles", status_code=201)
@@ -104,6 +110,19 @@ def assign_role(payload: UserRoleWrite, db: Session = Depends(get_db)):
     result = serialize_assignment(user, role)
     db.add(UserRole(user_id=user.user_id, role_id=role.role_id))
     commit(db, "تخصیص ثبت نشد. ممکن است قبلاً ثبت شده باشد یا کاربر یا نقش دیگر موجود نباشد.")
+    return result
+
+
+@router.put("/user-roles/{user_id}/{role_id}")
+def update_user_role(user_id: Id, role_id: Id, payload: UserRoleUpdate, db: Session = Depends(get_db)):
+    assignment = db.get(UserRole, (user_id, role_id), with_for_update=True)
+    if assignment is None:
+        raise HTTPException(404, "این تخصیص پیدا نشد.")
+    role = find_role(db, payload.roleId)
+    user = db.get(User, user_id)
+    result = serialize_assignment(user, role)
+    assignment.role_id = role.role_id
+    commit(db, "تغییر نقش ذخیره نشد. ممکن است نقش جدید قبلاً به این کاربر تخصیص داده شده یا دیگر موجود نباشد.")
     return result
 
 
