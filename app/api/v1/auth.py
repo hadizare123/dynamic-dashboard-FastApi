@@ -13,6 +13,7 @@ from app.Directory.database import get_db
 from app.models.auth import User, LoginSession, LoginLimit, UserRole
 from app.models.resources import AccessLevel, Resource, ResourceType, RoleResource
 from app.services.passwords import hash_password, verify_password
+from app.services.archive_category_access import archive_permissions
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
 COOKIE = "dashboard_session"
@@ -54,17 +55,21 @@ def public_user(user):
 
 
 SYSTEM_CODES = ("dashboard", "archive")
-SYSTEM_ACCESS_ENABLED = os.getenv("DASHBOARD_ENFORCE_SYSTEM_ACCESS", "").strip().lower() in {"1", "true"}
+
 
 
 def allowed_systems(db: Session, user: User) -> list[str]:
-    if not SYSTEM_ACCESS_ENABLED:
-        return list(SYSTEM_CODES)
 
     stmt = (
         select(Resource.resource_code)
-        .join(RoleResource, RoleResource.resource_id == Resource.resource_id)
-        .join(UserRole, UserRole.role_id == RoleResource.role_id)
+        .join(
+            RoleResource,
+            RoleResource.resource_id == Resource.resource_id
+        )
+        .join(
+            UserRole,
+            UserRole.role_id == RoleResource.role_id
+        )
         .where(
             UserRole.user_id == user.user_id,
             RoleResource.access_level == AccessLevel.OPEN,
@@ -72,11 +77,15 @@ def allowed_systems(db: Session, user: User) -> list[str]:
             Resource.is_active.is_(True),
             Resource.parent_id.is_(None),
             Resource.resource_code.in_(SYSTEM_CODES),
-        )
+            )
         .distinct()
     )
-    return list(db.scalars(stmt.order_by(Resource.resource_code)))
 
+    return list(
+        db.scalars(
+            stmt.order_by(Resource.resource_code)
+        )
+    )
 
 def require_system(code: str):
     if code not in SYSTEM_CODES:
@@ -136,7 +145,9 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
 @router.get("/me")
 def me(response: Response, user: User = Depends(current_user), db: Session = Depends(get_db)):
     response.headers["Cache-Control"] = "no-store"
-    return {**public_user(user), "allowedSystems": allowed_systems(db, user)}
+    systems = allowed_systems(db, user)
+    return {**public_user(user), "allowedSystems": systems,
+            **(archive_permissions(db, user) if "archive" in systems else {"archiveAccess": {}, "archiveCategoryAccess": {}})}
 
 
 @router.post("/logout", dependencies=[Depends(csrf_check)])

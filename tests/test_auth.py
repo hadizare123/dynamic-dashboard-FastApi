@@ -38,6 +38,21 @@ def sign_in(client, user, password):
     return client.post("/api/auth/login", json={"username": user.username, "password": password},
                        headers={"X-Dashboard-CSRF": "1", "Origin": "http://localhost:5173"})
 
+def test_search_users_requires_admin_and_filters_results(auth_client):
+    client, db, user, password = auth_client
+    assert client.get("/api/admin/users/search", params={"q": user.username}).status_code == 401
+    assert sign_in(client, user, password).status_code == 200
+    assert client.get("/api/admin/users/search", params={"q": user.username}).status_code == 403
+    user.is_admin = True
+    db.commit()
+    by_name = client.get("/api/admin/users/search", params={"q": user.username.upper()})
+    assert by_name.status_code == 200
+    assert [item["userId"] for item in by_name.json()] == [user.user_id]
+    by_id = client.get("/api/admin/users/search", params={"q": str(user.user_id)})
+    assert any(item["userId"] == user.user_id for item in by_id.json())
+    assert client.get("/api/admin/users/search", params={"q": "   "}).json() == []
+    assert client.get("/api/admin/users/search", params={"q": user.username + "%"}).json() == []
+
 
 def test_password_storage():
     password = "a sufficiently long password"

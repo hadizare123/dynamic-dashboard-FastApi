@@ -4,6 +4,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import Column, Index, Integer, MetaData, String, Table, delete, func, insert, select, update
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 
+from sqlalchemy.orm import Session
+
+from app.Directory.database import get_db
+from app.api.v1.auth import current_user
+from app.services.archive_category_access import archive_permissions
+
 from .settings import archive_engine
 
 # Keep these stable IDs aligned with the Vue SVG catalog.
@@ -32,7 +38,7 @@ Index('uq_archive_categories_code', func.lower(categories.c.code), unique=True)
 
 
 class CategoryInput(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True)
+    model_config = ConfigDict(str_strip_whitespace=True, extra='forbid')
     title: str = Field(min_length=1, max_length=150)
     code: str = Field(min_length=1, max_length=50)
     icon_key: str | None = Field(default=None, max_length=40)
@@ -52,8 +58,35 @@ class CategoryInput(BaseModel):
         return value
 
 
-class CategoryOutput(CategoryInput):
-    category_id: int
+class CategoryPatch(CategoryInput):
+    # Omission keeps the value in the database; explicit null is invalid except for icon_key.
+    title: str = Field(default='', min_length=1, max_length=150)
+    code: str = Field(default='', min_length=1, max_length=50)
+
+
+def need(levels, key, minimum=2):
+    if levels[key] < minimum:
+        raise HTTPException(403, 'برای این بخش یا عملیات مجوز کافی ندارید.')
+
+
+FIELD_KEYS = {'title': 'title', 'code': 'code', 'icon_key': 'icon'}
+
+
+def project(row, levels, *, editor=False):
+    if not editor and not levels['list']:
+        return {}
+    result = {'category_id': row['category_id']}
+    for key, permission in FIELD_KEYS.items():
+        if not editor and permission != 'icon':
+            permission = f'list.{permission}'
+        if levels[permission] and (editor or key != 'icon_key' or levels['list.title']):
+            result[key] = row[key]
+    return result
+
+
+def pdf_category_options():
+    columns = (categories.c.category_id, categories.c.title, categories.c.code)
+    return [dict(row) for row in execute(select(*columns).order_by(categories.c.category_id.desc()), many=True)]
 
 
 def execute(statement, *, many=False):
@@ -75,28 +108,59 @@ def execute(statement, *, many=False):
         raise
 
 
-def make_router(require_admin, csrf_check):
-    router = APIRouter(prefix='/categories', dependencies=[Depends(require_admin)])
+def make_router(csrf_check):
+    router = APIRouter(prefix='/categories')
     write = [Depends(csrf_check)]
 
-    @router.get('', response_model=list[CategoryOutput])
-    def list_categories():
-        return execute(select(categories).order_by(categories.c.category_id.desc()), many=True)
+    def permissions(actor=Depends(current_user), db: Session = Depends(get_db)):
+        levels = archive_permissions(db, actor)['archiveCategoryAccess']
+        need(levels, 'form')
+        return levels
 
-    @router.post('', status_code=201, response_model=CategoryOutput, dependencies=write)
-    def create_category(payload: CategoryInput):
-        return execute(insert(categories).values(**payload.model_dump()).returning(*categories.c))
+    @router.get('')
+    def list_categories(response: Response, reload: bool = False, levels=Depends(permissions)):
+        need(levels, 'list')
+        if reload:
+            need(levels, 'reload')
+        response.headers['Cache-Control'] = 'no-store'
+        return [project(row, levels) for row in execute(select(categories).order_by(categories.c.category_id.desc()), many=True)]
 
-    @router.put('/{category_id}', response_model=CategoryOutput, dependencies=write)
-    def update_category(category_id: int, payload: CategoryInput):
-        row = execute(update(categories).where(categories.c.category_id == category_id)
-                      .values(**payload.model_dump(exclude_unset=True)).returning(*categories.c))
+    @router.get('/{category_id}')
+    def read_category(category_id: int, response: Response, levels=Depends(permissions)):
+        need(levels, 'list')
+        need(levels, 'update')
+        row = execute(select(categories).where(categories.c.category_id == category_id))
         if row is None:
             raise HTTPException(404, 'دسته‌بندی پیدا نشد.')
-        return row
+        response.headers['Cache-Control'] = 'no-store'
+        return project(row, levels, editor=True)
+
+    @router.post('', status_code=201, dependencies=write)
+    def create_category(payload: CategoryInput, levels=Depends(permissions)):
+        need(levels, 'create')
+        changes = payload.model_dump(exclude_unset=True)
+        for key in changes:
+            need(levels, FIELD_KEYS[key])
+        row = execute(insert(categories).values(**changes).returning(*categories.c))
+        return project(row, levels)
+
+    @router.put('/{category_id}', dependencies=write)
+    def update_category(category_id: int, payload: CategoryPatch, levels=Depends(permissions)):
+        need(levels, 'update')
+        changes = payload.model_dump(exclude_unset=True)
+        if not changes:
+            raise HTTPException(422, 'برای ذخیره، دست‌کم یک فیلد قابل‌ویرایش بفرستید.')
+        for key in changes:
+            need(levels, FIELD_KEYS[key])
+        row = execute(update(categories).where(categories.c.category_id == category_id)
+                      .values(**changes).returning(*categories.c))
+        if row is None:
+            raise HTTPException(404, 'دسته‌بندی پیدا نشد.')
+        return project(row, levels)
 
     @router.delete('/{category_id}', status_code=204, dependencies=write)
-    def delete_category(category_id: int):
+    def delete_category(category_id: int, levels=Depends(permissions)):
+        need(levels, 'delete')
         row = execute(delete(categories).where(categories.c.category_id == category_id)
                       .returning(categories.c.category_id))
         if row is None:

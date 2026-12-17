@@ -1,6 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.Directory.database import get_db
@@ -45,6 +46,16 @@ def commit(db):
 @users_router.get("")
 def list_users(db: Session = Depends(get_db)):
     return [serialize(user) for user in db.query(User).order_by(User.user_id).all()]
+
+@users_router.get("/search")
+def search_users(q: str = Query(min_length=1, max_length=100), db: Session = Depends(get_db)):
+    term = q.strip().translate(str.maketrans('۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩', '01234567890123456789'))
+    if not term:
+        return []
+    condition = User.username.icontains(term, autoescape=True)
+    if term.isascii() and term.isdigit() and len(term) <= 18:
+        condition = or_(condition, User.user_id == int(term))
+    return [serialize(user) for user in db.query(User).filter(condition).order_by(User.user_id).limit(30).all()]
 
 
 @users_router.post("", status_code=201)
